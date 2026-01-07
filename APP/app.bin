@@ -1,0 +1,396 @@
+library(shiny)
+library(ggplot2)
+library(dplyr)
+library(ggcorrplot) 
+
+# --- 1. Helper Function (Unchanged) ---
+parse_date_yyyy_mm_dd <- function(date_string) {
+  if (is.na(date_string) || date_string == "") {
+    return(NA) 
+  }
+  parts <- strsplit(date_string, "-")[[1]]
+  if (length(parts) != 3) {
+    return(NA)
+  }
+  year <- as.numeric(parts[1])
+  month <- as.numeric(parts[2])
+  day <- as.numeric(parts[3])
+  if (is.na(year) || is.na(month) || is.na(day)) {
+    return(NA)
+  }
+  date_num <- year * 10000 + month * 100 + day
+  return(date_num)
+}
+
+
+# --- 2. Load and Process Data ONCE ---
+tryCatch({
+  city_hour_raw <- read.csv("city_hour_clean.csv")
+  station_hour_raw <- read.csv("station_hour_clean.csv")
+}, error = function(e) {
+  stop("FATAL ERROR: Could not load data files. \nMake sure 'city_hour_clean.csv' and 'station_hour_clean.csv' are in the same folder as your app.R file. \nOriginal error: ", e$message)
+})
+
+# --- Pre-process City Data (Daily) ---
+city_hour_raw$DateNum <- sapply(city_hour_raw$Date, parse_date_yyyy_mm_dd)
+city_day_processed <- city_hour_raw %>%
+  group_by(City, DateNum) %>%
+  summarise(
+    Year = first(as.numeric(substr(Date, 1, 4))),
+    PM2.5 = mean(PM2.5, na.rm = TRUE),
+    PM10 = mean(PM10, na.rm = TRUE),
+    NO = mean(NO, na.rm = TRUE),
+    NO2 = mean(NO2, na.rm = TRUE),
+    NOx = mean(NOx, na.rm = TRUE),
+    NH3 = mean(NH3, na.rm = TRUE),
+    CO = mean(CO, na.rm = TRUE),
+    SO2 = mean(SO2, na.rm = TRUE),
+    O3 = mean(O3, na.rm = TRUE),
+    Benzene = mean(Benzene, na.rm = TRUE),
+    Toluene = mean(Toluene, na.rm = TRUE),
+    Xylene = mean(Xylene, na.rm = TRUE),
+    AQI = mean(AQI, na.rm = TRUE),
+    AQI_Bucket = first(AQI_Bucket), 
+    .groups = 'drop'
+  )
+
+# --- NEW: Add COVID-19 Period Column (to Daily Data) ---
+# Using March 1, 2020 as the cutoff
+city_day_processed <- city_day_processed %>%
+  mutate(CovidPeriod = ifelse(DateNum < 20200301, "Pre-COVID", "During-COVID"))
+
+# --- NEW: Create Yearly Aggregated Data ---
+city_year_processed <- city_day_processed %>%
+  group_by(City, Year) %>%
+  summarise(
+    PM2.5 = mean(PM2.5, na.rm = TRUE),
+    PM10 = mean(PM10, na.rm = TRUE),
+    NO = mean(NO, na.rm = TRUE),
+    NO2 = mean(NO2, na.rm = TRUE),
+    NOx = mean(NOx, na.rm = TRUE),
+    NH3 = mean(NH3, na.rm = TRUE),
+    CO = mean(CO, na.rm = TRUE),
+    SO2 = mean(SO2, na.rm = TRUE),
+    O3 = mean(O3, na.rm = TRUE),
+    Benzene = mean(Benzene, na.rm = TRUE),
+    Toluene = mean(Toluene, na.rm = TRUE),
+    Xylene = mean(Xylene, na.rm = TRUE),
+    AQI = mean(AQI, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+# --- Pre-process Station Data (Unchanged) ---
+station_hour_raw$DateNum <- sapply(station_hour_raw$Date, parse_date_yyyy_mm_dd)
+station_day_processed <- station_hour_raw %>%
+  group_by(City, Station, DateNum, Date) %>% 
+  summarise(
+    PM2.5 = mean(PM2.5, na.rm = TRUE),
+    PM10 = mean(PM10, na.rm = TRUE),
+    AQI = mean(AQI, na.rm = TRUE),
+    NO2 = mean(NO2, na.rm = TRUE),
+    O3 = mean(O3, na.rm = TRUE),
+    CO = mean(CO, na.rm = TRUE),
+    SO2 = mean(SO2, na.rm = TRUE),
+    .groups = 'drop'
+  )
+
+# --- Pre-calculate values for UI ---
+all_city_choices_list <- unique(na.omit(city_day_processed$City))
+all_city_choices_with_all <- c("All Cities", all_city_choices_list)
+min_date_real_val <- as.Date(as.character(min(city_day_processed$DateNum, na.rm = TRUE)), format="%Y%m%d")
+max_date_real_val <- as.Date(as.character(max(city_day_processed$DateNum, na.rm = TRUE)), format="%Y%m%d")
+
+# --- NEW: Get Min/Max Year for Slider ---
+min_year_val <- min(city_year_processed$Year, na.rm = TRUE)
+max_year_val <- max(city_year_processed$Year, na.rm = TRUE)
+
+
+# --- 3. UI ---
+ui <- navbarPage("Indian Air Quality Analysis",
+                 # --- MODIFIED: Tab 1 UI now uses Year Slider ---
+                 tabPanel("Yearly Trends (RQ 1)",
+                          sidebarLayout(
+                            sidebarPanel(
+                              selectInput("pollutant_rq1", "Select Pollutant:",
+                                          choices = c("PM2.5", "PM10", "NO2", "O3", "CO", "SO2", "AQI")),
+                              sliderInput("year_range_rq1", "Year Range:",
+                                          min = min_year_val, max = max_year_val, 
+                                          value = c(min_year_val, max_year_val),
+                                          step = 1, sep = "") # 'sep = ""' removes the comma, e.g., 2,015 -> 2015
+                            ),
+                            mainPanel(
+                              plotOutput("city_trends_plot")
+                            )
+                          )
+                 ),
+                 
+                 tabPanel("Pollution Profile (RQ 2)",
+                          sidebarLayout(
+                            sidebarPanel(
+                              selectInput("city_rq2", "Select City:", choices = all_city_choices_list),
+                              checkboxGroupInput("pollutants_rq2", "Select Pollutants to Correlate:",
+                                                 choices = c("PM2.5", "PM10", "NO", "NO2", "NOx", "NH3", "CO", "SO2", "O3"),
+                                                 selected = c("PM2.5", "NO2", "CO", "O3"))
+                            ),
+                            mainPanel(
+                              plotOutput("correlation_plot")
+                            )
+                          )
+                 ),
+                 
+                 tabPanel("Diurnal Patterns (RQ 3)",
+                          sidebarLayout(
+                            sidebarPanel(
+                              selectInput("city_rq3", "Select City:", choices = all_city_choices_list),
+                              selectInput("pollutant_rq3", "Select Pollutant:",
+                                          choices = c("PM2.5", "PM10", "NO2", "O3", "CO", "SO2"))
+                            ),
+                            mainPanel(
+                              plotOutput("diurnal_plot")
+                            )
+                          )
+                 ),
+                 
+                 tabPanel("Station Variability (RQ 4)",
+                          sidebarLayout(
+                            sidebarPanel(
+                              dateInput("date_rq4", "Select Date:",
+                                        value = min_date_real_val, min = min_date_real_val, max = max_date_real_val),
+                              selectInput("city_rq4", "Select City:", choices = all_city_choices_list),
+                              selectInput("pollutant_rq4", "Select Pollutant:",
+                                          choices = c("PM2.5", "PM10", "NO2", "O3", "CO", "SO2", "AQI"))
+                            ),
+                            mainPanel(
+                              plotOutput("station_plot")
+                            )
+                          )
+                 ),
+                 
+                 tabPanel("Toxic Compounds (RQ 5)",
+                          sidebarLayout(
+                            sidebarPanel(
+                              selectInput("x_axis_rq5", "Select X-Axis:",
+                                          choices = c("CO", "NOx", "PM2.5"), selected = "CO"),
+                              selectInput("y_axis_rq5", "Select Y-Axis:",
+                                          choices = c("Benzene", "Toluene", "Xylene"), selected = "Benzene"),
+                              selectInput("city_rq5", "Select City (or All):", choices = all_city_choices_with_all)
+                            ),
+                            mainPanel(
+                              plotOutput("toxic_plot")
+                            )
+                          )
+                 ),
+                 
+                 tabPanel("AQI Evolution (RQ 6)",
+                          sidebarLayout(
+                            sidebarPanel(
+                              selectInput("city_rq6", "Select City:", choices = all_city_choices_list)
+                            ),
+                            mainPanel(
+                              plotOutput("aqi_evolution_plot")
+                            )
+                          )
+                 ),
+                 
+                 # --- NEW: COVID-19 Impact Tab ---
+                 tabPanel("COVID-19 Impact",
+                          sidebarLayout(
+                            sidebarPanel(
+                              selectInput("city_rq_covid", "Select City (or All):", 
+                                          choices = all_city_choices_with_all),
+                              selectInput("pollutant_rq_covid", "Select Pollutant:",
+                                          choices = c("PM2.5", "PM10", "NO2", "O3", "CO", "SO2", "AQI"),
+                                          selected = "NO2")
+                            ),
+                            mainPanel(
+                              plotOutput("covid_comparison_plot")
+                            )
+                          )
+                 ),
+                 
+                 tabPanel("About",
+                          verbatimTextOutput("about_text")
+                 )
+)
+
+
+# --- 4. Server (Optimized) ---
+server <- function(input, output, session) {
+  
+  # Reactive for DAILY data (now with CovidPeriod)
+  city_day_data <- reactive({
+    return(city_day_processed)
+  })
+  
+  # --- NEW: Reactive for YEARLY data ---
+  city_year_data <- reactive({
+    return(city_year_processed)
+  })
+  
+  station_day_data <- reactive({
+    return(station_day_processed)
+  })
+  
+  city_hour_data <- reactive({
+    return(city_hour_raw) 
+  })
+  
+  
+  # --- MODIFIED: City Trends plot now uses YEARLY data ---
+  output$city_trends_plot <- renderPlot({
+    city_year <- city_year_data() # Gets pre-processed YEARLY data
+    
+    filtered_data <- city_year %>%
+      filter(Year >= input$year_range_rq1[1] &
+               Year <= input$year_range_rq1[2])
+    
+    ggplot(filtered_data, aes(x = Year, y = .data[[input$pollutant_rq1]], color = City)) +
+      geom_line(alpha = 0.8, size = 1) +
+      geom_point(size = 2) +
+      labs(title = paste("Yearly Average Trends for", input$pollutant_rq1, "Across All Cities"),
+           x = "Year", y = paste("Yearly Average", input$pollutant_rq1)) +
+      scale_x_continuous(breaks = seq(min_year_val, max_year_val, 1)) + # Ensure integer years on axis
+      theme_minimal()
+  })
+  
+  output$correlation_plot <- renderPlot({
+    city_day <- city_day_data() 
+    
+    city_data <- city_day %>%
+      filter(City == input$city_rq2)
+    
+    if (nrow(city_data) < 2 || length(input$pollutants_rq2) < 2) {
+      return(NULL) 
+    }
+    
+    corr <- cor(city_data[, input$pollutants_rq2, drop = FALSE], use = "complete.obs")
+    
+    ggcorrplot(corr, 
+               hc.order = TRUE, 
+               type = "lower",
+               lab = TRUE, 
+               title = paste("Pollutant Correlation Profile for", input$city_rq2))
+  })
+  
+  output$diurnal_plot <- renderPlot({
+    city_hour <- city_hour_data() 
+    
+    diurnal_data <- city_hour %>%
+      filter(City == input$city_rq3) %>%
+      group_by(Hour) %>% 
+      summarise(Avg_Pollutant = mean(.data[[input$pollutant_rq3]], na.rm = TRUE), .groups = 'drop')
+    
+    ggplot(diurnal_data, aes(x = Hour, y = Avg_Pollutant)) +
+      geom_line(color = "red", size = 1.5) +
+      geom_point(color = "red", size = 3) +
+      labs(title = paste("Average Diurnal Pattern for", input$pollutant_rq3, "in", input$city_rq3),
+           x = "Hour of the Day (0-23)",
+           y = paste("Average", input$pollutant_rq3)) +
+      scale_x_continuous(breaks = seq(0, 23, by = 2)) +
+      theme_minimal()
+  })
+  
+  output$station_plot <- renderPlot({
+    station_day <- station_day_data() 
+    
+    selected_date_num <- as.numeric(format(input$date_rq4, "%Y%m%d"))
+    
+    station_data <- station_day %>%
+      filter(City == input$city_rq4 &
+               DateNum == selected_date_num)
+    
+    if(nrow(station_data) == 0) {
+      return(
+        ggplot() + 
+          labs(title = paste("No data available for", input$city_rq4, "on", input$date_rq4)) +
+          theme_minimal()
+      )
+    }
+    
+    ggplot(station_data, aes(x = Station, y = .data[[input$pollutant_rq4]], fill = Station)) +
+      geom_bar(stat = "identity") +
+      labs(title = paste(input$pollutant_rq4, "by Station in", input$city_rq4, "on", input$date_rq4),
+           x = "Station", y = input$pollutant_rq4) +
+      theme_minimal() +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "none")
+  })
+  
+  output$toxic_plot <- renderPlot({
+    city_day <- city_day_data() 
+    
+    if(input$city_rq5 == "All Cities") {
+      plot_data <- city_day
+    } else {
+      plot_data <- city_day %>% filter(City == input$city_rq5)
+    }
+    
+    ggplot(plot_data, aes(x = .data[[input$x_axis_rq5]], y = .data[[input$y_axis_rq5]])) +
+      geom_point(aes(color = City), alpha = 0.5) + 
+      geom_smooth(method = "lm", se = FALSE) + 
+      labs(title = paste(input$y_axis_rq5, "vs.", input$x_axis_rq5),
+           x = input$x_axis_rq5, y = input$y_axis_rq5) +
+      theme_minimal()
+  })
+  
+  output$aqi_evolution_plot <- renderPlot({
+    city_day <- city_day_data() 
+    
+    aqi_data <- city_day %>%
+      filter(City == input$city_rq6) %>%
+      group_by(Year, AQI_Bucket) %>%
+      summarise(Count = n(), .groups = 'drop') %>%
+      filter(!is.na(AQI_Bucket)) 
+    
+    aqi_levels <- c("Good", "Satisfactory", "Moderate", "Poor", "Very Poor", "Severe")
+    aqi_data$AQI_Bucket <- factor(aqi_data$AQI_Bucket, levels = aqi_levels)
+    
+    ggplot(aqi_data, aes(x = Year, y = Count, fill = AQI_Bucket)) +
+      geom_bar(stat = "identity", position = "fill") + 
+      scale_y_continuous(labels = scales::percent) +
+      labs(title = paste("Evolution of AQI Categories in", input$city_rq6),
+           x = "Year", y = "Percentage of Days") +
+      scale_fill_brewer(palette = "RdYlGn", direction = -1) +
+      theme_minimal()
+  })
+  
+  # --- NEW: Server logic for COVID-19 Plot ---
+  output$covid_comparison_plot <- renderPlot({
+    city_day <- city_day_data() # Gets daily data with 'CovidPeriod' column
+    
+    # Filter for city
+    if(input$city_rq_covid == "All Cities") {
+      plot_data <- city_day
+      plot_title <- paste("COVID-19 Impact on", input$pollutant_rq_covid, "in All Cities")
+    } else {
+      plot_data <- city_day %>% filter(City == input$city_rq_covid)
+      plot_title <- paste("COVID-19 Impact on", input$pollutant_rq_covid, "in", input$city_rq_covid)
+    }
+    
+    # Filter out NA values for the plot
+    plot_data <- plot_data %>%
+      filter(!is.na(.data[[input$pollutant_rq_covid]]) & !is.na(CovidPeriod))
+    
+    ggplot(plot_data, aes(x = CovidPeriod, y = .data[[input$pollutant_rq_covid]], fill = CovidPeriod)) +
+      geom_boxplot(na.rm = TRUE) +
+      labs(title = plot_title,
+           x = "Period",
+           y = paste("Average Daily", input$pollutant_rq_covid)) +
+      theme_minimal() +
+      scale_fill_manual(values = c("Pre-COVID" = "lightblue", "During-COVID" = "salmon")) +
+      theme(legend.position = "none")
+  })
+  
+  
+  output$about_text <- renderText({
+    "Air Quality Analysis App\n
+      Data Source: Indian Air Quality Data (from hourly CSVs)\n
+      Project for: [Your Course Name]\n
+      By: [Your Names]\n
+      This app performs Exploratory Data Analysis (EDA) on air quality
+      in major Indian cities, addressing the 6 project research questions
+      and analyzing the impact of COVID-19."
+  })
+}
+
+# --- 5. Run the App ---
+shinyApp(ui = ui, server = server)
